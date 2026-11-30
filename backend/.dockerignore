@@ -1,0 +1,14 @@
+# .dockerignore for backend
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.log
+.git/
+.gitignore
+

@@ -1,0 +1,11 @@
+# .dockerignore for frontend
+node_modules/
+.next/
+.git/
+*.log
+.env
+.env.*
+!.env.example
+Dockerfile
+.dockerignore
+
