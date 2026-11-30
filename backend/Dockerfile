@@ -30,5 +30,6 @@ COPY . .
 EXPOSE 8000
 
 # Azure App Service sets PORT env var – honour it
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Seed demo users/tickets/runbooks (idempotent), then start the API
+CMD ["sh", "-c", "python seed.py || echo \"WARNING: seeding failed\"; exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]
 
