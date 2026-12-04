@@ -41,8 +41,14 @@ jobs:
 
       - name: Push ${{ matrix.service }} image
         run: |
-          docker push $IMAGE:${{ github.sha }}
-          docker push $IMAGE:latest
+          # ghcr.io sometimes rejects the very first push of a new package; retry a few times
+          for TAG in ${{ github.sha }} latest; do
+            for ATTEMPT in 1 2 3; do
+              docker push $IMAGE:$TAG && break
+              [ $ATTEMPT = 3 ] && exit 1
+              echo "Push failed, retrying in 15s..."; sleep 15
+            done
+          done
 
   deploy:
     needs: build
