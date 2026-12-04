@@ -1,163 +1,178 @@
 #!/bin/bash
 # =============================================================================
-# Azure AI Helpdesk — One-Shot Deploy Script
-# Usage: bash azure-deploy.sh <resource-group> <location>
-# Example: bash azure-deploy.sh rg-ai-helpdesk eastus
+# AI Helpdesk -> Azure, using only free-tier services
+#
+#   Frontend + Backend : Azure Container Apps (consumption plan, scales to zero,
+#                        covered by the monthly free grant)
+#   Docker images      : GitHub Container Registry (ghcr.io, free) - built by
+#                        .github/workflows/deploy-azure.yml on every push
+#   Database           : Azure Database for PostgreSQL Flexible Server, B1ms
+#                        (free for 12 months on an Azure free account)
+#   LLM / Vector DB    : Groq + Pinecone (already external, free tiers)
+#
+# Before running:
+#   1. az login
+#   2. Push to GitHub once so the images exist, then make both packages public:
+#      github.com/<you> -> Packages -> ai-helpdesk-backend / ai-helpdesk-frontend
+#      -> Package settings -> Change visibility -> Public
+#   3. export PG_PASSWORD='...'   (8+ chars, upper + lower + number + symbol)
+#
+# Usage (Git Bash, from the repo root):
+#   bash azure-deploy.sh [resource-group] [location]
+#   bash azure-deploy.sh rg-ai-helpdesk centralindia
 # =============================================================================
 
 set -euo pipefail
+export MSYS_NO_PATHCONV=1   # stop Git Bash from rewriting /subscriptions/... paths
 
-# ------------ CONFIGURATION (edit these) -------------------------------------
+# ------------ CONFIGURATION ---------------------------------------------------
 RESOURCE_GROUP="${1:-rg-ai-helpdesk}"
-LOCATION="${2:-eastus}"
-ACR_NAME="acrhelpdesk$(head /dev/urandom | tr -dc 'a-z0-9' | head -c 6)"
-PLAN_NAME="plan-helpdesk"
-BACKEND_APP="app-helpdesk-backend"
-FRONTEND_APP="app-helpdesk-frontend"
+LOCATION="${2:-centralindia}"
+GITHUB_OWNER="${GITHUB_OWNER:-sasithrac}"          # lowercase GitHub user/org
+CAE_NAME="cae-helpdesk"                             # Container Apps environment
+BACKEND_APP="helpdesk-backend"
+FRONTEND_APP="helpdesk-frontend"
 PG_SERVER="pg-helpdesk-$(head /dev/urandom | tr -dc 'a-z0-9' | head -c 6)"
 PG_ADMIN="helpdeskadmin"
-PG_PASSWORD="${PG_PASSWORD:?Set PG_PASSWORD before running, e.g. export PG_PASSWORD=...}"
 PG_DB="helpdesk_db"
-
-# AI / Pinecone secrets (set before running OR export as env vars)
-AI_API_KEY="${AI_API_KEY:-REPLACE_ME}"
-AI_MODEL="${AI_MODEL:-openai/gpt-oss-120b}"
-PINECONE_API_KEY="${PINECONE_API_KEY:-REPLACE_ME}"
-PINECONE_INDEX="${PINECONE_INDEX:-it-helpdesk-runbooks}"
+PG_PASSWORD="${PG_PASSWORD:?Set PG_PASSWORD first, e.g. export PG_PASSWORD='MyStr0ng#Pass'}"
 JWT_SECRET="${JWT_SECRET:-$(openssl rand -hex 32)}"
+
+BACKEND_IMAGE="ghcr.io/${GITHUB_OWNER}/ai-helpdesk-backend:latest"
+FRONTEND_IMAGE="ghcr.io/${GITHUB_OWNER}/ai-helpdesk-frontend:latest"
+
+# AI / Pinecone keys: taken from backend/.env unless already exported
+if [ -f backend/.env ]; then
+  while IFS='=' read -r key value; do
+    key="${key//$'\r'/}"; value="${value//$'\r'/}"
+    case "$key" in
+      AI_API_KEY|AI_MODEL|PINECONE_API_KEY|PINECONE_INDEX_NAME)
+        if [ -z "${!key:-}" ]; then export "$key=$value"; fi ;;
+    esac
+  done < <(grep -E '^[A-Z_]+=' backend/.env)
+fi
+AI_API_KEY="${AI_API_KEY:?AI_API_KEY missing (backend/.env)}"
+PINECONE_API_KEY="${PINECONE_API_KEY:?PINECONE_API_KEY missing (backend/.env)}"
+AI_MODEL="${AI_MODEL:-openai/gpt-oss-120b}"
+PINECONE_INDEX_NAME="${PINECONE_INDEX_NAME:-it-helpdesk-runbooks}"
 # -----------------------------------------------------------------------------
 
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  Azure AI IT Helpdesk Deployment"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+# az on Windows prints \r\n; strip it from values we capture
+azv() { az "$@" | tr -d '\r'; }
 
-# 1. Resource Group
-echo "[1/8] Creating Resource Group: $RESOURCE_GROUP"
-az group create --name "$RESOURCE_GROUP" --location "$LOCATION"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "  AI Helpdesk -> Azure (free tier)  |  $RESOURCE_GROUP  |  $LOCATION"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-# 2. Azure Container Registry
-echo "[2/8] Creating ACR: $ACR_NAME"
-az acr create --resource-group "$RESOURCE_GROUP" \
-  --name "$ACR_NAME" --sku Basic --admin-enabled true
+# 0. Pre-flight: logged in, and images are public on ghcr.io
+SUBSCRIPTION=$(azv account show --query name -o tsv) || { echo "Run 'az login' first."; exit 1; }
+echo "Subscription: $SUBSCRIPTION"
 
-ACR_LOGIN_SERVER=$(az acr show --name "$ACR_NAME" --query loginServer -o tsv)
-ACR_PASSWORD=$(az acr credential show --name "$ACR_NAME" --query "passwords[0].value" -o tsv)
+check_image_public() {
+  local repo="$1" token
+  token=$(curl -s "https://ghcr.io/token?scope=repository:${GITHUB_OWNER}/${repo}:pull" | sed -E 's/.*"token":"([^"]+)".*/\1/')
+  curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $token" \
+    -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
+    "https://ghcr.io/v2/${GITHUB_OWNER}/${repo}/manifests/latest"
+}
+for repo in ai-helpdesk-backend ai-helpdesk-frontend; do
+  if [ "$(check_image_public $repo)" != "200" ]; then
+    echo "ERROR: ghcr.io/${GITHUB_OWNER}/${repo} is missing or private."
+    echo "       Push to main (GitHub Actions builds it), then set the package to Public."
+    exit 1
+  fi
+done
+echo "Images on ghcr.io are public ✔"
 
-# 3. Azure Database for PostgreSQL Flexible Server
-echo "[3/8] Creating PostgreSQL server: $PG_SERVER"
+# 1. Providers + CLI extension (one-time per subscription)
+echo "[1/6] Registering resource providers..."
+az extension add --name containerapp --upgrade --only-show-errors
+for ns in Microsoft.App Microsoft.DBforPostgreSQL; do
+  az provider register --namespace "$ns" --wait
+done
+
+# 2. Resource group
+echo "[2/6] Resource group: $RESOURCE_GROUP"
+az group create --name "$RESOURCE_GROUP" --location "$LOCATION" -o none
+
+# 3. PostgreSQL (B1ms + 32 GB = the free-account SKU)
+echo "[3/6] PostgreSQL server: $PG_SERVER (takes ~5-10 min)"
 az postgres flexible-server create \
   --resource-group "$RESOURCE_GROUP" \
   --name "$PG_SERVER" \
   --location "$LOCATION" \
   --admin-user "$PG_ADMIN" \
   --admin-password "$PG_PASSWORD" \
-  --sku-name Standard_B1ms \
-  --tier Burstable \
-  --storage-size 32 \
-  --version 16 \
-  --yes
+  --tier Burstable --sku-name Standard_B1ms \
+  --storage-size 32 --version 16 \
+  --public-access 0.0.0.0 \
+  --database-name "$PG_DB" \
+  --yes -o none
 
-az postgres flexible-server db create \
+PG_HOST=$(azv postgres flexible-server show -g "$RESOURCE_GROUP" -n "$PG_SERVER" --query fullyQualifiedDomainName -o tsv)
+PG_PASSWORD_URL=$(python -c "import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=''))" "$PG_PASSWORD")
+DATABASE_URL="postgresql://${PG_ADMIN}:${PG_PASSWORD_URL}@${PG_HOST}:5432/${PG_DB}?sslmode=require"
+
+# 4. Container Apps environment (no Log Analytics = no log ingestion cost)
+echo "[4/6] Container Apps environment: $CAE_NAME"
+az containerapp env create \
   --resource-group "$RESOURCE_GROUP" \
-  --server-name "$PG_SERVER" \
-  --database-name "$PG_DB"
+  --name "$CAE_NAME" \
+  --location "$LOCATION" \
+  --logs-destination none -o none
 
-# Allow Azure services to connect
-az postgres flexible-server firewall-rule create \
-  --resource-group "$RESOURCE_GROUP" \
-  --name "$PG_SERVER" \
-  --rule-name AllowAzureServices \
-  --start-ip-address 0.0.0.0 --end-ip-address 0.0.0.0
+DOMAIN=$(azv containerapp env show -g "$RESOURCE_GROUP" -n "$CAE_NAME" --query properties.defaultDomain -o tsv)
+BACKEND_URL="https://${BACKEND_APP}.${DOMAIN}"
+FRONTEND_URL="https://${FRONTEND_APP}.${DOMAIN}"
 
-PG_HOST=$(az postgres flexible-server show \
-  --resource-group "$RESOURCE_GROUP" --name "$PG_SERVER" \
-  --query fullyQualifiedDomainName -o tsv)
-
-DATABASE_URL="postgresql://${PG_ADMIN}:${PG_PASSWORD}@${PG_HOST}:5432/${PG_DB}?sslmode=require"
-
-# 4. App Service Plan (Linux)
-echo "[4/8] Creating App Service Plan: $PLAN_NAME"
-az appservice plan create \
-  --resource-group "$RESOURCE_GROUP" \
-  --name "$PLAN_NAME" \
-  --is-linux \
-  --sku B2
-
-# 5. Build & Push Backend image
-echo "[5/8] Building & pushing backend image..."
-az acr build \
-  --registry "$ACR_NAME" \
-  --image "helpdesk-backend:latest" \
-  ./backend
-
-# 6. Deploy Backend App Service
-echo "[6/8] Creating backend App Service: $BACKEND_APP"
-az webapp create \
-  --resource-group "$RESOURCE_GROUP" \
-  --plan "$PLAN_NAME" \
-  --name "$BACKEND_APP" \
-  --deployment-container-image-name "${ACR_LOGIN_SERVER}/helpdesk-backend:latest"
-
-az webapp config appsettings set \
+# 5. Backend (seeds the database on start, see backend/Dockerfile)
+echo "[5/6] Backend app: $BACKEND_URL"
+az containerapp create \
   --resource-group "$RESOURCE_GROUP" \
   --name "$BACKEND_APP" \
-  --settings \
-    DATABASE_URL="$DATABASE_URL" \
-    JWT_SECRET_KEY="$JWT_SECRET" \
-    AI_API_KEY="$AI_API_KEY" \
-    AI_MODEL="$AI_MODEL" \
-    PINECONE_API_KEY="$PINECONE_API_KEY" \
-    PINECONE_INDEX_NAME="$PINECONE_INDEX" \
-    CORS_ORIGINS="https://${FRONTEND_APP}.azurewebsites.net" \
-    PORT="8000" \
-    WEBSITES_PORT="8000"
+  --environment "$CAE_NAME" \
+  --image "$BACKEND_IMAGE" \
+  --target-port 8000 --ingress external \
+  --cpu 0.5 --memory 1.0Gi \
+  --min-replicas 0 --max-replicas 1 \
+  --secrets "database-url=$DATABASE_URL" "jwt-secret=$JWT_SECRET" \
+            "ai-api-key=$AI_API_KEY" "pinecone-api-key=$PINECONE_API_KEY" \
+  --env-vars "DATABASE_URL=secretref:database-url" "JWT_SECRET_KEY=secretref:jwt-secret" \
+             "AI_API_KEY=secretref:ai-api-key" "PINECONE_API_KEY=secretref:pinecone-api-key" \
+             "AI_MODEL=$AI_MODEL" "PINECONE_INDEX_NAME=$PINECONE_INDEX_NAME" \
+             "CORS_ORIGINS=$FRONTEND_URL" \
+  -o none
 
-az webapp config container set \
-  --resource-group "$RESOURCE_GROUP" \
-  --name "$BACKEND_APP" \
-  --docker-registry-server-url "https://${ACR_LOGIN_SERVER}" \
-  --docker-registry-server-user "$ACR_NAME" \
-  --docker-registry-server-password "$ACR_PASSWORD"
-
-BACKEND_URL="https://${BACKEND_APP}.azurewebsites.net"
-
-# 7. Build & Push Frontend image
-echo "[7/8] Building & pushing frontend image..."
-az acr build \
-  --registry "$ACR_NAME" \
-  --image "helpdesk-frontend:latest" \
-  --build-arg "NEXT_PUBLIC_API_URL=${BACKEND_URL}" \
-  ./frontend
-
-az webapp create \
-  --resource-group "$RESOURCE_GROUP" \
-  --plan "$PLAN_NAME" \
-  --name "$FRONTEND_APP" \
-  --deployment-container-image-name "${ACR_LOGIN_SERVER}/helpdesk-frontend:latest"
-
-az webapp config appsettings set \
+# 6. Frontend (proxies /api/v1/* to BACKEND_URL at runtime)
+echo "[6/6] Frontend app: $FRONTEND_URL"
+az containerapp create \
   --resource-group "$RESOURCE_GROUP" \
   --name "$FRONTEND_APP" \
-  --settings \
-    NEXT_PUBLIC_API_URL="$BACKEND_URL" \
-    PORT="3000" \
-    WEBSITES_PORT="3000"
+  --environment "$CAE_NAME" \
+  --image "$FRONTEND_IMAGE" \
+  --target-port 3000 --ingress external \
+  --cpu 0.25 --memory 0.5Gi \
+  --min-replicas 0 --max-replicas 1 \
+  --env-vars "BACKEND_URL=$BACKEND_URL" \
+  -o none
 
-az webapp config container set \
-  --resource-group "$RESOURCE_GROUP" \
-  --name "$FRONTEND_APP" \
-  --docker-registry-server-url "https://${ACR_LOGIN_SERVER}" \
-  --docker-registry-server-user "$ACR_NAME" \
-  --docker-registry-server-password "$ACR_PASSWORD"
-
-# 8. Summary
 echo ""
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  ✅  Deployment Complete!"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  🌐 Frontend   : https://${FRONTEND_APP}.azurewebsites.net"
-echo "  🔧 Backend API : ${BACKEND_URL}"
-echo "  📖 Swagger     : ${BACKEND_URL}/docs"
-echo "  🗄️  Database   : $PG_HOST"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "  ✅  Deployment complete"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "  🌐 Frontend : $FRONTEND_URL"
+echo "  🔧 Backend  : $BACKEND_URL/docs"
+echo "  🗄️  Database : $PG_HOST"
+echo ""
+echo "  First request after idle takes ~30-60 s (apps scale to zero to stay free)."
+echo "  Login: kavitha.m@company.com / Password123!"
+echo ""
+echo "  Optional - auto-deploy on every git push:"
+echo "    az ad sp create-for-rbac --name gh-ai-helpdesk --role contributor \\"
+echo "      --scopes /subscriptions/\$(az account show --query id -o tsv)/resourceGroups/$RESOURCE_GROUP --json-auth"
+echo "    -> paste the JSON as GitHub secret AZURE_CREDENTIALS"
+echo "    -> add GitHub variable AZURE_RESOURCE_GROUP = $RESOURCE_GROUP"
+echo ""
+echo "  Pause the database when not using it:  az postgres flexible-server stop -g $RESOURCE_GROUP -n $PG_SERVER"
+echo "  Delete everything:                      az group delete -n $RESOURCE_GROUP --yes"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

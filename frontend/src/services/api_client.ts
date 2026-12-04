@@ -1,5 +1,5 @@
-export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000/api/v1";
-const API_ORIGIN = new URL(API_BASE).origin; // http://127.0.0.1:8000
+// Same-origin path. The Next.js route in src/app/api/v1/[...path] forwards it to the backend.
+export const API_BASE = "/api/v1";
 
 // Where the login is saved in the browser
 export const TOKEN_KEY = "helpdesk_jwt_token";
@@ -8,7 +8,7 @@ export const USER_KEY = "helpdesk_user_profile";
 function buildUrl(endpoint: string): string {
   if (endpoint.startsWith("http")) return endpoint;
   // HATEOAS links from the backend already include /api/v1 (e.g. "/api/v1/tickets/INC-1001")
-  if (endpoint.startsWith("/api/")) return `${API_ORIGIN}${endpoint}`;
+  if (endpoint.startsWith("/api/")) return endpoint;
   return `${API_BASE}${endpoint}`;
 }
 
