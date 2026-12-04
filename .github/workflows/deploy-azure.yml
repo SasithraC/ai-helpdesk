@@ -19,6 +19,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         service: [backend, frontend]
     steps:
@@ -32,10 +33,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build & push ${{ matrix.service }} image
+      - name: Build ${{ matrix.service }} image
         run: |
           IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ai-helpdesk-${{ matrix.service }}
-          docker build -t $IMAGE:${{ github.sha }} -t $IMAGE:latest ./${{ matrix.service }}
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          docker build --progress=plain -t $IMAGE:${{ github.sha }} -t $IMAGE:latest ./${{ matrix.service }}
+
+      - name: Push ${{ matrix.service }} image
+        run: |
           docker push $IMAGE:${{ github.sha }}
           docker push $IMAGE:latest
 
