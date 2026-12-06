@@ -106,8 +106,12 @@ az postgres flexible-server create \
   --tier Burstable --sku-name Standard_B1ms \
   --storage-size 32 --version 16 \
   --public-access 0.0.0.0 \
-  --database-name "$PG_DB" \
   --yes -o none
+
+az postgres flexible-server db create \
+  --resource-group "$RESOURCE_GROUP" \
+  --server-name "$PG_SERVER" \
+  --database-name "$PG_DB" -o none
 
 PG_HOST=$(azv postgres flexible-server show -g "$RESOURCE_GROUP" -n "$PG_SERVER" --query fullyQualifiedDomainName -o tsv)
 PG_PASSWORD_URL=$(python -c "import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=''))" "$PG_PASSWORD")
