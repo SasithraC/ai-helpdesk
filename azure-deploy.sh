@@ -19,7 +19,7 @@
 #
 # Usage (Git Bash, from the repo root):
 #   bash azure-deploy.sh [resource-group] [location]
-#   bash azure-deploy.sh rg-ai-helpdesk centralindia
+#   bash azure-deploy.sh rg-ai-helpdesk southeastasia
 # =============================================================================
 
 set -euo pipefail
@@ -27,7 +27,7 @@ export MSYS_NO_PATHCONV=1   # stop Git Bash from rewriting /subscriptions/... pa
 
 # ------------ CONFIGURATION ---------------------------------------------------
 RESOURCE_GROUP="${1:-rg-ai-helpdesk}"
-LOCATION="${2:-centralindia}"
+LOCATION="${2:-southeastasia}"   # B1ms PostgreSQL is not offered to free accounts in India regions
 GITHUB_OWNER="${GITHUB_OWNER:-sasithrac}"          # lowercase GitHub user/org
 CAE_NAME="cae-helpdesk"                             # Container Apps environment
 BACKEND_APP="helpdesk-backend"
