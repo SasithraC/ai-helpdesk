@@ -5,8 +5,10 @@ from core.config import settings
 Base = declarative_base()
 
 
-# PostgreSQL Database Engine
-engine = create_engine(settings.DATABASE_URL)
+# PostgreSQL in normal use. SQLite (e.g. sqlite:///./helpdesk.db) also works for a
+# demo deploy without a DB server; FastAPI uses threads, so SQLite needs check_same_thread off.
+connect_args = {"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(settings.DATABASE_URL, connect_args=connect_args)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 

@@ -6,16 +6,16 @@
 #                        covered by the monthly free grant)
 #   Docker images      : GitHub Container Registry (ghcr.io, free) - built by
 #                        .github/workflows/deploy-azure.yml on every push
-#   Database           : Azure Database for PostgreSQL Flexible Server, B1ms
-#                        (free for 12 months on an Azure free account)
+#   Database           : SQLite inside the backend container (default, free;
+#                        demo data is re-seeded whenever the app restarts)
+#                        or USE_POSTGRES=1 for PostgreSQL Flexible Server B1ms
+#                        (free-trial subscriptions are often refused this SKU)
 #   LLM / Vector DB    : Groq + Pinecone (already external, free tiers)
 #
 # Before running:
 #   1. az login
-#   2. Push to GitHub once so the images exist, then make both packages public:
-#      github.com/<you> -> Packages -> ai-helpdesk-backend / ai-helpdesk-frontend
-#      -> Package settings -> Change visibility -> Public
-#   3. export PG_PASSWORD='...'   (8+ chars, upper + lower + number + symbol)
+#   2. Push to GitHub once so the images exist (they must be public on ghcr.io)
+#   3. Only with USE_POSTGRES=1: export PG_PASSWORD='...' (upper, lower, number, symbol)
 #
 # Usage (Git Bash, from the repo root):
 #   bash azure-deploy.sh [resource-group] [location]
@@ -27,7 +27,8 @@ export MSYS_NO_PATHCONV=1   # stop Git Bash from rewriting /subscriptions/... pa
 
 # ------------ CONFIGURATION ---------------------------------------------------
 RESOURCE_GROUP="${1:-rg-ai-helpdesk}"
-LOCATION="${2:-southeastasia}"   # B1ms PostgreSQL is not offered to free accounts in India regions
+LOCATION="${2:-southeastasia}"
+USE_POSTGRES="${USE_POSTGRES:-0}"
 GITHUB_OWNER="${GITHUB_OWNER:-sasithrac}"          # lowercase GitHub user/org
 CAE_NAME="cae-helpdesk"                             # Container Apps environment
 BACKEND_APP="helpdesk-backend"
@@ -35,7 +36,9 @@ FRONTEND_APP="helpdesk-frontend"
 PG_SERVER="pg-helpdesk-$(head /dev/urandom | tr -dc 'a-z0-9' | head -c 6)"
 PG_ADMIN="helpdeskadmin"
 PG_DB="helpdesk_db"
-PG_PASSWORD="${PG_PASSWORD:?Set PG_PASSWORD first, e.g. export PG_PASSWORD='MyStr0ng#Pass'}"
+if [ "$USE_POSTGRES" = 1 ]; then
+  PG_PASSWORD="${PG_PASSWORD:?Set PG_PASSWORD first, e.g. export PG_PASSWORD='MyStr0ng#Pass'}"
+fi
 JWT_SECRET="${JWT_SECRET:-$(openssl rand -hex 32)}"
 
 BACKEND_IMAGE="ghcr.io/${GITHUB_OWNER}/ai-helpdesk-backend:latest"
@@ -87,7 +90,9 @@ echo "Images on ghcr.io are public ✔"
 # 1. Providers + CLI extension (one-time per subscription)
 echo "[1/6] Registering resource providers..."
 az extension add --name containerapp --upgrade --only-show-errors
-for ns in Microsoft.App Microsoft.DBforPostgreSQL; do
+PROVIDERS="Microsoft.App"
+[ "$USE_POSTGRES" = 1 ] && PROVIDERS="$PROVIDERS Microsoft.DBforPostgreSQL"
+for ns in $PROVIDERS; do
   az provider register --namespace "$ns" --wait
 done
 
@@ -95,7 +100,12 @@ done
 echo "[2/6] Resource group: $RESOURCE_GROUP"
 az group create --name "$RESOURCE_GROUP" --location "$LOCATION" -o none
 
-# 3. PostgreSQL (B1ms + 32 GB = the free-account SKU)
+# 3. Database
+if [ "$USE_POSTGRES" != 1 ]; then
+  echo "[3/6] Database: SQLite inside the backend container"
+  DATABASE_URL="sqlite:///./helpdesk.db"
+  PG_HOST="(SQLite in container)"
+else
 echo "[3/6] PostgreSQL server: $PG_SERVER (takes ~5-10 min)"
 az postgres flexible-server create \
   --resource-group "$RESOURCE_GROUP" \
@@ -116,6 +126,7 @@ az postgres flexible-server db create \
 PG_HOST=$(azv postgres flexible-server show -g "$RESOURCE_GROUP" -n "$PG_SERVER" --query fullyQualifiedDomainName -o tsv)
 PG_PASSWORD_URL=$(python -c "import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=''))" "$PG_PASSWORD")
 DATABASE_URL="postgresql://${PG_ADMIN}:${PG_PASSWORD_URL}@${PG_HOST}:5432/${PG_DB}?sslmode=require"
+fi
 
 # 4. Container Apps environment (no Log Analytics = no log ingestion cost)
 echo "[4/6] Container Apps environment: $CAE_NAME"
@@ -177,6 +188,6 @@ echo "      --scopes /subscriptions/\$(az account show --query id -o tsv)/resour
 echo "    -> paste the JSON as GitHub secret AZURE_CREDENTIALS"
 echo "    -> add GitHub variable AZURE_RESOURCE_GROUP = $RESOURCE_GROUP"
 echo ""
-echo "  Pause the database when not using it:  az postgres flexible-server stop -g $RESOURCE_GROUP -n $PG_SERVER"
+[ "$USE_POSTGRES" = 1 ] && echo "  Pause the database when not using it:  az postgres flexible-server stop -g $RESOURCE_GROUP -n $PG_SERVER"
 echo "  Delete everything:                      az group delete -n $RESOURCE_GROUP --yes"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
